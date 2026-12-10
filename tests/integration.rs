@@ -30,17 +30,24 @@ struct Device {
     calls: Vec<(String, HashMap<String, String>, Vec<u8>)>,
     reject_power: bool,
     disable_media: bool,
+    /// Bumped by the test to end the current session, as the appliance does.
+    session: u32,
+    logins: u32,
 }
 type Shared = Arc<Mutex<Device>>;
+fn session_token(session: u32) -> String {
+    format!("test-session-{session}")
+}
 fn ok(value: Value) -> Response {
     axum::Json(json!({"ok":true,"result":value})).into_response()
 }
 async fn ws(
-    State(_state): State<Shared>,
+    State(state): State<Shared>,
     headers: HeaderMap,
     upgrade: WebSocketUpgrade,
 ) -> Response {
-    if headers.get("Token").and_then(|v| v.to_str().ok()) != Some("test-session") {
+    let valid = session_token(state.lock().await.session);
+    if headers.get("Token").and_then(|v| v.to_str().ok()) != Some(valid.as_str()) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
     upgrade.on_upgrade(|mut socket| async move {
@@ -65,13 +72,19 @@ async fn api(
 ) -> Response {
     let path = request.uri().path().to_string();
     if path == "/api/auth/login" {
+        let mut state = state.lock().await;
+        state.logins += 1;
         return (
-            [("set-cookie", "auth_token=test-session; HttpOnly")],
+            [(
+                "set-cookie",
+                format!("auth_token={}; HttpOnly", session_token(state.session)),
+            )],
             axum::Json(json!({"ok":true,"result":{}})),
         )
             .into_response();
     }
-    if request.headers().get("Token").and_then(|v| v.to_str().ok()) != Some("test-session") {
+    let valid = session_token(state.lock().await.session);
+    if request.headers().get("Token").and_then(|v| v.to_str().ok()) != Some(valid.as_str()) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
     let data = match to_bytes(request.into_body(), 8 * 1024 * 1024).await {
@@ -407,6 +420,32 @@ async fn transfers_stream_beyond_mcp_limits_and_are_single_use() {
             .status(),
         StatusCode::GONE
     );
+}
+
+#[tokio::test]
+async fn expired_backend_session_is_renewed_once() {
+    let rig = setup().await;
+    assert_eq!(
+        tool(&rig.router, "kvm_status", json!({})).await["isError"],
+        false
+    );
+    assert_eq!(rig.state.lock().await.logins, 1);
+
+    // The appliance ends the session on its own (GL.iNet caps sessions at 12 hours).
+    rig.state.lock().await.session += 1;
+    let result = tool(&rig.router, "kvm_capture", json!({"target":2})).await;
+    assert_ne!(result["isError"], true, "{result}");
+    assert_eq!(rig.state.lock().await.logins, 2);
+
+    rig.state.lock().await.session += 1;
+    let result = tool(
+        &rig.router,
+        "kvm_input",
+        json!({"target":2,"input":{"action":"text","text":"hi"}}),
+    )
+    .await;
+    assert_ne!(result["isError"], true, "{result}");
+    assert_eq!(rig.state.lock().await.logins, 3);
 }
 
 #[tokio::test]

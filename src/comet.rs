@@ -128,12 +128,41 @@ impl Comet {
             .query(query)
             .timeout(Duration::from_secs(30)))
     }
-    async fn check(&self, response: Response) -> Result<Response> {
-        if response.status().as_u16() == 401 || response.status().as_u16() == 403 {
-            *self.token.lock().await = None;
-            if let Some((task, _)) = self.ws.lock().await.take() {
-                task.abort();
+    /// Forgets the backend session so the next request logs in again.
+    async fn drop_session(&self) {
+        *self.token.lock().await = None;
+        if let Some((task, _)) = self.ws.lock().await.take() {
+            task.abort();
+        }
+    }
+    /// Sends a request whose body can be rebuilt. The appliance ends sessions on
+    /// its own schedule (GL.iNet firmware caps them at 12 hours even when the
+    /// login asks for no expiry), so a rejected session is replaced once with a
+    /// fresh login before the request counts as an authentication failure.
+    async fn send(
+        &self,
+        method: Method,
+        path: &str,
+        query: &[(&str, String)],
+        customize: impl Fn(reqwest::RequestBuilder) -> reqwest::RequestBuilder,
+    ) -> Result<Response> {
+        let mut retried = false;
+        loop {
+            let response = customize(self.request(method.clone(), path, query).await?)
+                .send()
+                .await
+                .map_err(|_| Error::Transport)?;
+            if !retried && is_auth_rejection(&response) {
+                retried = true;
+                self.drop_session().await;
+                continue;
             }
+            return Ok(response);
+        }
+    }
+    async fn check(&self, response: Response) -> Result<Response> {
+        if is_auth_rejection(&response) {
+            self.drop_session().await;
             return Err(Error::Auth);
         }
         if !response.status().is_success() {
@@ -151,24 +180,12 @@ impl Comet {
         Ok(value.get_mut("result").ok_or(Error::Protocol)?.take())
     }
     async fn get(&self, path: &str) -> Result<Value> {
-        self.parse(
-            self.request(Method::GET, path, &[])
-                .await?
-                .send()
-                .await
-                .map_err(|_| Error::Transport)?,
-        )
-        .await
+        self.parse(self.send(Method::GET, path, &[], |r| r).await?)
+            .await
     }
     async fn post(&self, path: &str, query: &[(&str, String)]) -> Result<Value> {
-        self.parse(
-            self.request(Method::POST, path, query)
-                .await?
-                .send()
-                .await
-                .map_err(|_| Error::Transport)?,
-        )
-        .await
+        self.parse(self.send(Method::POST, path, query, |r| r).await?)
+            .await
     }
     fn validate_target(&self, target: u8) -> Result<()> {
         if target == 0 || target > self.config.ports {
@@ -318,11 +335,8 @@ impl KvmBackend for Comet {
         self.ensure_stream().await?;
         for attempt in 0..6 {
             let response = self
-                .request(Method::GET, "api/streamer/snapshot", &[])
-                .await?
-                .send()
-                .await
-                .map_err(|_| Error::Transport)?;
+                .send(Method::GET, "api/streamer/snapshot", &[], |r| r)
+                .await?;
             if response.status().as_u16() == 503 && attempt < 5 {
                 tokio::time::sleep(Duration::from_millis(200 * (attempt + 1))).await;
                 continue;
@@ -356,13 +370,11 @@ impl KvmBackend for Comet {
                     query.push(("keymap", keymap));
                 }
                 self.parse(
-                    self.request(Method::POST, "api/hid/print", &query)
-                        .await?
-                        .header("Content-Type", "text/plain; charset=utf-8")
-                        .body(text)
-                        .send()
-                        .await
-                        .map_err(|_| Error::Transport)?,
+                    self.send(Method::POST, "api/hid/print", &query, |r| {
+                        r.header("Content-Type", "text/plain; charset=utf-8")
+                            .body(text.clone())
+                    })
+                    .await?,
                 )
                 .await
             }
@@ -467,6 +479,8 @@ impl KvmBackend for Comet {
         validate_name(name)?;
         let _guard = self.gate.lock().await;
         let state = self.not_connected().await?;
+        // The streamed body cannot be replayed, so this request relies on the
+        // session that not_connected() just used or renewed.
         if state
             .pointer("/storage/images")
             .and_then(|v| v.get(name))
@@ -500,16 +514,13 @@ impl KvmBackend for Comet {
         validate_name(name)?;
         let guard = self.gate.clone().lock_owned().await;
         let response = self
-            .request(
+            .send(
                 Method::GET,
                 "api/msd/read",
                 &[("image", name.into()), ("compress", "none".into())],
+                |r| r.timeout(self.transfer_timeout),
             )
-            .await?
-            .timeout(self.transfer_timeout)
-            .send()
-            .await
-            .map_err(|_| Error::Transport)?;
+            .await?;
         let response = self.check(response).await?;
         let size = response.content_length().ok_or(Error::Protocol)?;
         let mut chunks = response.bytes_stream();
@@ -524,6 +535,9 @@ impl KvmBackend for Comet {
     }
 }
 
+fn is_auth_rejection(response: &Response) -> bool {
+    matches!(response.status().as_u16(), 401 | 403)
+}
 fn coordinate(value: f64) -> i32 {
     (value * 65535.0 - 32768.0).round() as i32
 }
