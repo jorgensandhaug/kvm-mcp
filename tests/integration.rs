@@ -425,7 +425,10 @@ async fn transfers_stream_beyond_mcp_limits_and_are_single_use() {
 #[tokio::test]
 async fn expired_backend_session_is_renewed_once() {
     let rig = setup().await;
-    assert_eq!(tool(&rig.router, "kvm_status", json!({})).await["isError"], false);
+    assert_eq!(
+        tool(&rig.router, "kvm_status", json!({})).await["isError"],
+        false
+    );
     assert_eq!(rig.state.lock().await.logins, 1);
 
     // The appliance ends the session on its own (GL.iNet caps sessions at 12 hours).
@@ -435,7 +438,12 @@ async fn expired_backend_session_is_renewed_once() {
     assert_eq!(rig.state.lock().await.logins, 2);
 
     rig.state.lock().await.session += 1;
-    let result = tool(&rig.router, "kvm_input", json!({"target":2,"input":{"action":"text","text":"hi"}})).await;
+    let result = tool(
+        &rig.router,
+        "kvm_input",
+        json!({"target":2,"input":{"action":"text","text":"hi"}}),
+    )
+    .await;
     assert_ne!(result["isError"], true, "{result}");
     assert_eq!(rig.state.lock().await.logins, 3);
 }
